@@ -18,4 +18,12 @@ Replace `COM5` with the Zaber USB serial port. Add `--home` only when it is safe
 python ..\zaber_stage_test.py --port COM5 --home --move-absolute 10
 ```
 
+To inspect all three rails on the shared USB chain without moving anything:
+
+```powershell
+python .\zaber_stage_test.py --port COM5 --list
+```
+
+The listing reports each device address, model, serial number, axis, current position in millimetres, and homed state.
+
 The bundle targets Windows 64-bit and Python 3.13. The Zaber Motion Library uses the Zaber ASCII protocol over the stage's USB serial connection.

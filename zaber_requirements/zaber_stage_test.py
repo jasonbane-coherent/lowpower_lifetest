@@ -11,10 +11,19 @@ def main() -> int:
     parser.add_argument("--home", action="store_true")
     parser.add_argument("--move-absolute", type=float, metavar="MM")
     parser.add_argument("--move-relative", type=float, metavar="MM")
+    parser.add_argument("--list", action="store_true", help="List every device and axis; do not move")
     args = parser.parse_args()
     if args.move_absolute is not None and args.move_relative is not None:
         parser.error("choose only one movement option")
     with ZaberStage(args.port, args.device, args.axis) as stage:
+        if args.list:
+            for item in stage.list_devices():
+                print(f"Device {item['device']}: {item['model']} (serial {item['serial']})")
+                for axis in item["axes"]:
+                    position = axis["position_mm"]
+                    position_text = f"{position:.6f} mm" if position is not None else axis["position_error"]
+                    print(f"  Axis {axis['axis']}: position={position_text}, homed={axis['homed']}")
+            return 0
         print(f"Connected: {stage.identify()}")
         print(f"Homed: {stage.is_homed()}")
         if args.home:
