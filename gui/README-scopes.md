@@ -46,3 +46,9 @@ The channel map uses this shape:
 ## Logging and telemetry storage
 
 The top-level `storage` config supports `log_directory`, `data_directory`, and `log_level`. Relative directories are resolved from the folder containing `laser_config.json`. The current example uses `logs`, `data`, and `DEBUG`. Application diagnostics append to `logs/lifetest.log`; Arduino status and LabMax power readings append as JSON Lines to `data/telemetry-YYYY-MM-DD.jsonl`. Raw scope waveforms are not persisted yet because scope acquisition is not integrated into the GUI.
+
+## Shelf pages and Zaber positioning
+
+Shelf pages open maximized by default. Change `SHELF_PAGE_MODE` in `gui/lifetest_gui.py` to `"windowed"` or `"fullscreen"` to change that behavior. Each shelf page shows all eight positions, live Arduino and LabMax readings, configured laser details, a laser detail subpage, and a **Move rail to this laser** button.
+
+The top-level `zaber` config selects `mode`: `simulated` is the default and never opens a COM port; `real` uses each laser's `zaber_com_port`, `zaber_device_number`, and `zaber_axis_number`. Target `location` accepts a number or a value such as `350 mm`. Real moves run on a worker thread and are refused when the stage axis is not homed. The shelf screen polls live rail position in real mode and shows the simulated position in simulation mode. Home is available in both modes. End requires a verified coordinate in `zaber.end_position_mm_by_shelf`, for example `"1": 1200.0`; it remains disabled while the target is unset. Motion requests and results are logged and recorded in the telemetry JSONL stream.

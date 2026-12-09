@@ -4,12 +4,27 @@
     "data_directory": "data",
     "log_level": "DEBUG"
   },
+  "zaber": {
+    "mode": "simulated",
+    "baud_rate": 115200,
+    "simulated_move_delay_s": 0.4,
+    "position_poll_interval_s": 2.0,
+    "end_position_mm_by_shelf": {
+      "1": null,
+      "2": null,
+      "3": null
+    }
+  },
   "lasers": [
     {
       "name": "Laser 1",
       "rack": "1",
       "shelf": "1",
       "position": "1",
+      "location": "100 mm",
+      "zaber_com_port": "COM5",
+      "zaber_device_number": 1,
+      "zaber_axis_number": 1,
       "laser_serial_number": "TRIDENT-0001",
       "configuration_name": "Lowpower baseline",
       "total_operating_hours": 0,
@@ -25,8 +40,12 @@
     {
       "name": "Laser 2",
       "rack": "1",
-      "shelf": "2",
+      "shelf": "1",
       "position": "2",
+      "location": "350 mm",
+      "zaber_com_port": "COM5",
+      "zaber_device_number": 1,
+      "zaber_axis_number": 1,
       "laser_serial_number": "TRIDENT-0002",
       "configuration_name": "Lowpower baseline",
       "total_operating_hours": 0,
@@ -41,8 +60,12 @@
     {
       "name": "Laser 3",
       "rack": "1",
-      "shelf": "3",
+      "shelf": "1",
       "position": "8",
+      "location": "800 mm",
+      "zaber_com_port": "COM5",
+      "zaber_device_number": 1,
+      "zaber_axis_number": 1,
       "laser_serial_number": "TRIDENT-0003",
       "configuration_name": "Lowpower baseline",
       "total_operating_hours": 0,

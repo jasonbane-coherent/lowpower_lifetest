@@ -16,6 +16,7 @@ from src.arduino_monitor import ArduinoMonitor
 from src.data_store import LifetestDataStore
 from src.labmax_monitor import LabMaxMonitor
 from src.picoscope_monitor import PicoScopeMonitor
+from src.zaber_controller import ZaberMoveController
 
 
 BASE_DIR = Path(__file__).resolve().parents[1]
@@ -35,6 +36,8 @@ COLORS = {
     "gray": "#667386",
 }
 UI_REFRESH_MS = 500
+SHELF_PAGE_MODE = "zoomed"  # Options: "zoomed", "fullscreen", "windowed".
+SHELF_GRID_COLUMNS = 4
 
 
 def host_memory_mb() -> tuple[float | None, float | None]:
@@ -109,11 +112,14 @@ class RackOverview(tk.Tk):
         self.monitor: ArduinoMonitor | None = None
         self.labmax_monitor: LabMaxMonitor | None = None
         self.scope_monitor: PicoScopeMonitor | None = None
+        self.zaber_controller: ZaberMoveController | None = None
         self.data_store: LifetestDataStore | None = None
+        self.config_data: dict = {}
         self.laser_widgets: dict[tuple[int, int], dict[str, tk.Widget]] = {}
         self.labmax_widgets: dict[int, tuple[tk.Canvas, tk.Label]] = {}
         self.scope_widgets: dict[int, tuple[tk.Canvas, tk.Label]] = {}
         self.scope_shelves: dict[int, dict] = {}
+        self.shelf_pages: dict[int, dict] = {}
         self._closing = False
         self._shutdown_complete = False
         self._refresh_started = False
@@ -269,6 +275,16 @@ class RackOverview(tk.Tk):
 
         logger = self.data_store.logger
         logger.info("Loaded config %s with %d laser entries", self.config_path, len(lasers))
+        self.config_data = config
+        zaber_config = config.get("zaber", {})
+        if not isinstance(zaber_config, dict):
+            zaber_config = {}
+        if self.zaber_controller is None:
+            self.zaber_controller = ZaberMoveController(
+                zaber_config, on_status=self._record_zaber_status, lasers=lasers
+            )
+        else:
+            self.zaber_controller.configure(zaber_config, lasers)
 
         if self.monitor:
             self.monitor.stop()
@@ -562,6 +578,8 @@ class RackOverview(tk.Tk):
             light.itemconfig(1, fill=color, outline=color)
             text.config(text=f"Shelf {shelf} {trigger}→{waveform} · {state}")
 
+        self._refresh_shelf_pages(snapshots, labmaxes, scope_statuses)
+
         process_mb, system_mb = host_memory_mb()
         mem_text = f"RAM {process_mb:.0f}MB" if process_mb is not None else "RAM n/a"
         if system_mb is not None:
@@ -579,18 +597,517 @@ class RackOverview(tk.Tk):
         self.after(UI_REFRESH_MS, self.refresh_status)
 
     def open_shelf(self, shelf: int) -> None:
+        existing = self.shelf_pages.get(shelf)
+        if existing and existing["window"].winfo_exists():
+            existing["window"].lift()
+            return
+
         window = tk.Toplevel(self)
-        window.title(f"Shelf {shelf} | Laser detail")
+        window.title(f"Trident Lifetest | Shelf {shelf}")
         window.configure(bg=COLORS["background"])
-        window.geometry("900x420")
+        window.geometry("1440x900")
+        if SHELF_PAGE_MODE == "zoomed":
+            try:
+                window.state("zoomed")
+            except tk.TclError:
+                pass
+        elif SHELF_PAGE_MODE == "fullscreen":
+            window.attributes("-fullscreen", True)
+
+        page = {"window": window, "tiles": []}
+        self.shelf_pages[shelf] = page
+        window.protocol("WM_DELETE_WINDOW", lambda s=shelf: self.close_shelf_page(s))
+        window.bind("<Escape>", lambda _event, s=shelf: self.close_shelf_page(s))
+
+        header = tk.Frame(window, bg=COLORS["background"], padx=18, pady=10)
+        header.pack(fill="x")
         tk.Label(
-            window, text=f"SHELF {shelf}  /  LASER DETAIL", bg=COLORS["background"],
-            fg=COLORS["text"], font=("Segoe UI", 16, "bold"),
-        ).pack(anchor="w", padx=18, pady=(16, 6))
+            header, text=f"SHELF {shelf}  /  LASERS", bg=COLORS["background"],
+            fg=COLORS["text"], font=("Segoe UI", 18, "bold"),
+        ).pack(side="left")
+        simulated = bool(self.zaber_controller and self.zaber_controller.mode == "simulated")
+        mode_label = tk.Label(
+            header,
+            text="ZABER SIMULATION · no hardware motion" if simulated else "ZABER REAL MODE",
+            bg=COLORS["background"],
+            fg=COLORS["yellow"] if simulated else COLORS["green"],
+            font=("Segoe UI", 10, "bold"),
+        )
+        mode_label.pack(side="left", padx=20)
+        page["mode_label"] = mode_label
+        tk.Button(
+            header, text="Back to rack", command=lambda s=shelf: self.close_shelf_page(s),
+            bg=COLORS["tile"], fg=COLORS["text"], relief="flat", padx=12, pady=5,
+        ).pack(side="right")
+
+        device_panel = tk.Frame(
+            window, bg=COLORS["panel"], padx=10, pady=8,
+            highlightthickness=1, highlightbackground=COLORS["border"],
+        )
+        device_panel.pack(fill="x", padx=14, pady=(0, 6))
         tk.Label(
-            window, text="Detailed controls and trends will be added here.",
-            bg=COLORS["background"], fg=COLORS["muted"], font=("Segoe UI", 10),
-        ).pack(anchor="w", padx=18)
+            device_panel, text="CONNECTED DEVICES", bg=COLORS["panel"],
+            fg=COLORS["muted"], font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 5))
+        device_cards = tk.Frame(device_panel, bg=COLORS["panel"])
+        device_cards.pack(fill="x")
+        for column in range(3):
+            device_cards.grid_columnconfigure(column, weight=1, uniform=f"devices-{shelf}")
+        device_widgets = {}
+        for column, (key, title) in enumerate((
+            ("labmax", "LabMax Power Meter"),
+            ("scope", "Scope / Vigo"),
+            ("zaber", "Zaber Rail"),
+        )):
+            card = tk.Frame(device_cards, bg=COLORS["tile"], padx=9, pady=6)
+            card.grid(row=0, column=column, sticky="nsew", padx=3)
+            tk.Label(
+                card, text=title, bg=COLORS["tile"], fg=COLORS["text"],
+                font=("Segoe UI", 10, "bold"),
+            ).pack(anchor="w")
+            status_row = tk.Frame(card, bg=COLORS["tile"])
+            status_row.pack(fill="x", pady=(3, 2))
+            light = self._light(status_row, COLORS["gray"])
+            status_label = tk.Label(
+                status_row, text="Checking…", bg=COLORS["tile"],
+                fg=COLORS["muted"], font=("Segoe UI", 9), anchor="w",
+            )
+            status_label.pack(side="left", padx=(5, 0))
+            entry = {"light": light, "label": status_label}
+            if key == "zaber":
+                controls = tk.Frame(card, bg=COLORS["tile"])
+                controls.pack(anchor="w", pady=(3, 0))
+                entry["home_button"] = tk.Button(
+                    controls, text="Home", command=lambda s=shelf: self.home_rail(s),
+                    bg=COLORS["border"], fg=COLORS["text"], relief="flat", padx=10,
+                )
+                entry["home_button"].pack(side="left", padx=(0, 5))
+                entry["end_button"] = tk.Button(
+                    controls, text="End", command=lambda s=shelf: self.end_rail(s),
+                    bg=COLORS["border"], fg=COLORS["text"], relief="flat", padx=10,
+                )
+                entry["end_button"].pack(side="left")
+                entry["end_hint"] = tk.Label(
+                    controls, text="", bg=COLORS["tile"], fg=COLORS["muted"],
+                    font=("Segoe UI", 8),
+                )
+                entry["end_hint"].pack(side="left", padx=(8, 0))
+            device_widgets[key] = entry
+        page["device_widgets"] = device_widgets
+
+        grid = tk.Frame(window, bg=COLORS["background"], padx=12, pady=4)
+        grid.pack(fill="both", expand=True)
+        for column in range(SHELF_GRID_COLUMNS):
+            grid.grid_columnconfigure(column, weight=1, uniform=f"shelf-{shelf}-col")
+        for row in range(2):
+            grid.grid_rowconfigure(row, weight=1, uniform=f"shelf-{shelf}-row")
+
+        lasers = {}
+        for laser in self.config_data.get("lasers", []):
+            try:
+                if int(laser.get("shelf", 0)) == shelf:
+                    lasers[int(laser.get("position", 0))] = laser
+            except (TypeError, ValueError):
+                continue
+        for position in range(1, 9):
+            tile_data = self._shelf_laser_tile(
+                grid, shelf, position, lasers.get(position)
+            )
+            tile_data["frame"].grid(
+                row=(position - 1) // SHELF_GRID_COLUMNS,
+                column=(position - 1) % SHELF_GRID_COLUMNS,
+                sticky="nsew", padx=5, pady=5,
+            )
+            if tile_data.get("laser"):
+                page["tiles"].append(tile_data)
+
+    def close_shelf_page(self, shelf: int) -> None:
+        page = self.shelf_pages.pop(shelf, None)
+        if page and page["window"].winfo_exists():
+            page["window"].destroy()
+
+    def _shelf_laser_tile(
+        self, parent: tk.Misc, shelf: int, position: int,
+        laser: dict | None,
+    ) -> dict:
+        empty = laser is None
+        background = COLORS["tile"] if not empty else COLORS["tile_empty"]
+        card = tk.Frame(
+            parent, bg=background, padx=12, pady=10,
+            highlightthickness=1, highlightbackground=COLORS["border"],
+        )
+        if empty:
+            tk.Label(
+                card, text=f"POSITION {position:02d}", bg=background,
+                fg=COLORS["muted"], font=("Segoe UI", 12, "bold"),
+            ).pack(anchor="w")
+            tk.Label(
+                card, text="Unconfigured laser position", bg=background,
+                fg=COLORS["gray"], font=("Segoe UI", 10),
+            ).pack(anchor="w", pady=(8, 0))
+            return {"frame": card, "laser": None}
+
+        name = label_value(laser, "name", f"Laser {position}")
+        serial = label_value(laser, "laser_serial_number", "No serial")
+        top = tk.Frame(card, bg=background)
+        top.pack(fill="x")
+        tk.Label(
+            top, text=f"{position:02d}  {name}", bg=background,
+            fg=COLORS["text"], font=("Segoe UI", 14, "bold"),
+        ).pack(side="left")
+        tk.Button(
+            top, text="Details", command=lambda l=laser, s=shelf, p=position: self.open_laser_page(s, p, l),
+            bg=COLORS["border"], fg=COLORS["text"], relief="flat", padx=8,
+        ).pack(side="right")
+        tk.Label(
+            card, text=f"Serial: {serial}", bg=background,
+            fg=COLORS["muted"], font=("Segoe UI", 10),
+        ).pack(anchor="w", pady=(2, 7))
+
+        arduino_panel = tk.Frame(card, bg=COLORS["panel"], padx=8, pady=7)
+        arduino_panel.pack(fill="x", pady=(4, 0))
+        arduino_header = tk.Frame(arduino_panel, bg=COLORS["panel"])
+        arduino_header.pack(fill="x", pady=(0, 5))
+        arduino_light = self._light(arduino_header, COLORS["gray"])
+        arduino_connection_label = tk.Label(
+            arduino_header, text=f"ARDUINO · {self._arduino_port(laser) or 'NO PORT'} · WAITING",
+            bg=COLORS["panel"], fg=COLORS["muted"],
+            font=("Segoe UI", 9, "bold"), anchor="w",
+        )
+        arduino_connection_label.pack(side="left", padx=(5, 0))
+        telemetry_grid = tk.Frame(arduino_panel, bg=COLORS["panel"])
+        telemetry_grid.pack(fill="x")
+        telemetry_grid.grid_columnconfigure(0, weight=1, uniform=f"telemetry-{shelf}-{position}")
+        telemetry_grid.grid_columnconfigure(1, weight=1, uniform=f"telemetry-{shelf}-{position}")
+        telemetry_labels = {
+            "laser_ok": "Laser OK",
+            "enable_switch": "Enable switch",
+            "measurement_switch": "Measurement switch",
+            "prf_hz": "PRF",
+            "duty_percent": "Duty cycle",
+            "phase": "Phase",
+            "temperature_c": "Temperature",
+        }
+        telemetry_values = {}
+        for index, (field, title) in enumerate(telemetry_labels.items()):
+            metric = tk.Frame(telemetry_grid, bg=COLORS["panel"])
+            metric.grid(
+                row=index // 2, column=index % 2,
+                sticky="ew", padx=(0, 8), pady=2,
+            )
+            tk.Label(
+                metric, text=title, bg=COLORS["panel"], fg=COLORS["muted"],
+                font=("Segoe UI", 8), anchor="w",
+            ).pack(anchor="w")
+            value_label = tk.Label(
+                metric, text="—", bg=COLORS["panel"], fg=COLORS["text"],
+                font=("Segoe UI", 11, "bold"), anchor="w",
+            )
+            value_label.pack(anchor="w")
+            telemetry_values[field] = value_label
+        actions = tk.Frame(card, bg=background)
+        actions.pack(fill="x", side="bottom", pady=(8, 0))
+        move_button = tk.Button(
+            actions, text="Move rail to this laser",
+            command=lambda s=shelf, p=position, l=laser: self.move_to_laser(s, p, l),
+            bg=COLORS["blue"], fg="#07111d", activebackground=COLORS["green"],
+            relief="flat", font=("Segoe UI", 10, "bold"), padx=12, pady=7,
+        )
+        move_button.pack(side="left")
+        target_label = tk.Label(
+            actions, text=f"Target {label_value(laser, 'location')}",
+            bg=background, fg=COLORS["muted"], font=("Segoe UI", 9),
+        )
+        target_label.pack(side="left", padx=(8, 0))
+        move_label = tk.Label(
+            actions, text="", bg=background, fg=COLORS["muted"],
+            font=("Segoe UI", 9), anchor="w", wraplength=280,
+        )
+        move_label.pack(side="left", padx=(10, 0), fill="x", expand=True)
+        return {
+            "frame": card, "laser": laser, "shelf": shelf, "position": position,
+            "arduino_port": self._arduino_port(laser),
+            "arduino_light": arduino_light,
+            "arduino_connection_label": arduino_connection_label,
+            "telemetry_values": telemetry_values,
+            "move_label": move_label,
+            "move_button": move_button,
+        }
+
+    def open_laser_page(self, shelf: int, position: int, laser: dict) -> None:
+        window = tk.Toplevel(self)
+        laser_name = label_value(laser, "name", f"Laser {position}")
+        window.title(f"{laser_name} | Details")
+        window.configure(bg=COLORS["background"])
+        window.geometry("900x720")
+        body = tk.Frame(window, bg=COLORS["background"], padx=20, pady=16)
+        body.pack(fill="both", expand=True)
+        tk.Label(
+            body, text=f"SHELF {shelf}  /  POSITION {position:02d}",
+            bg=COLORS["background"], fg=COLORS["muted"],
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            body, text=label_value(laser, "name", f"Laser {position}"),
+            bg=COLORS["background"], fg=COLORS["text"],
+            font=("Segoe UI", 20, "bold"),
+        ).pack(anchor="w", pady=(2, 12))
+        live = self._laser_live_text(laser, shelf)
+        tk.Label(
+            body, text=live, bg=COLORS["tile"], fg=COLORS["text"],
+            font=("Segoe UI", 11, "bold"), anchor="w", padx=10, pady=8,
+        ).pack(fill="x", pady=(0, 12))
+        fields = tk.Frame(body, bg=COLORS["panel"], padx=12, pady=10)
+        fields.pack(fill="both", expand=True)
+        for key, value in laser.items():
+            display_value = json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else str(value)
+            row = tk.Frame(fields, bg=COLORS["panel"])
+            row.pack(fill="x", pady=2)
+            tk.Label(
+                row, text=f"{key.replace('_', ' ').title()}: ", width=26,
+                bg=COLORS["panel"], fg=COLORS["muted"],
+                font=("Segoe UI", 10, "bold"), anchor="w",
+            ).pack(side="left", anchor="n")
+            tk.Label(
+                row, text=display_value, bg=COLORS["panel"], fg=COLORS["text"],
+                font=("Segoe UI", 10), anchor="w", justify="left", wraplength=550,
+            ).pack(side="left", fill="x", expand=True)
+        controls = tk.Frame(body, bg=COLORS["background"])
+        controls.pack(fill="x", pady=(12, 0))
+        tk.Button(
+            controls, text="Move rail to this laser",
+            command=lambda s=shelf, p=position, l=laser: self.move_to_laser(s, p, l),
+            bg=COLORS["blue"], fg="#07111d", relief="flat", padx=12, pady=7,
+        ).pack(side="left")
+        tk.Button(
+            controls, text="Close", command=window.destroy,
+            bg=COLORS["tile"], fg=COLORS["text"], relief="flat", padx=12, pady=7,
+        ).pack(side="right")
+
+    def _laser_live_text(
+        self, laser: dict, shelf: int,
+        snapshots: dict | None = None, labmaxes: dict | None = None,
+        scope_statuses: dict | None = None,
+    ) -> str:
+        port = self._arduino_port(laser)
+        if snapshots is None:
+            snapshots = self.monitor.snapshots() if self.monitor else {}
+        if labmaxes is None:
+            labmaxes = self.labmax_monitor.snapshots() if self.labmax_monitor else {}
+        snapshot = snapshots.get(port) if port else None
+        status = snapshot.get("status", {}) if snapshot else {}
+        if snapshot and snapshot.get("online"):
+            enabled = "ON" if status.get("control_enable") else "OFF"
+            measuring = bool(status.get("measurement_switch")) or status.get("state") == "MEASUREMENT_MODE"
+            temp = status.get("temperature_c")
+            temp_text = f"{temp:.1f}°C" if isinstance(temp, (int, float)) and status.get("temperature_valid") else "—"
+            arduino_text = "online"
+        else:
+            enabled, measuring, temp_text, arduino_text = "—", False, "—", "offline"
+        labmax = labmaxes.get(shelf)
+        power = labmax.get("power_w") if labmax and labmax.get("online") else None
+        power_text = f"{power:.4g} W" if isinstance(power, (int, float)) else "—"
+        scope_map = self.scope_shelves.get(shelf, {})
+        if scope_statuses is None:
+            scope_statuses = self.scope_monitor.snapshots() if self.scope_monitor else {}
+        scope_state = scope_statuses.get(scope_map.get("scope_id", ""), {})
+        scope_channels = f"{scope_map.get('trigger_channel', '?')}→{scope_map.get('waveform_channel', '?')}"
+        scope_text = "SDK OK" if scope_state.get("online") else "SDK offline"
+        return (
+            f"ARD {arduino_text} · EN {enabled} · "
+            f"MEAS {'ON' if measuring else 'OFF' if arduino_text == 'online' else '—'} · "
+            f"T {temp_text} · Power {power_text} · Scope {scope_channels} {scope_text}"
+        )
+
+    def _refresh_shelf_pages(
+        self, snapshots: dict, labmaxes: dict, scope_statuses: dict,
+    ) -> None:
+        move_statuses = self.zaber_controller.snapshots() if self.zaber_controller else {}
+        rail_statuses = self.zaber_controller.rail_snapshots() if self.zaber_controller else {}
+        for shelf, page in list(self.shelf_pages.items()):
+            if not page["window"].winfo_exists():
+                self.shelf_pages.pop(shelf, None)
+                continue
+            for tile in page["tiles"]:
+                port = tile.get("arduino_port", "")
+                snapshot = snapshots.get(port) if port else None
+                online = bool(snapshot and snapshot.get("online"))
+                has_status = online and bool(snapshot.get("status"))
+                status = snapshot.get("status", {}) if snapshot else {}
+                if online:
+                    connection_color, connection_state = COLORS["green"], "CONNECTED"
+                elif snapshot and snapshot.get("last_error"):
+                    connection_color, connection_state = COLORS["red"], "ERROR"
+                else:
+                    connection_color, connection_state = COLORS["yellow"], "WAITING"
+                tile["arduino_light"].itemconfig(
+                    1, fill=connection_color, outline=connection_color,
+                )
+                tile["arduino_connection_label"].config(
+                    text=f"ARDUINO · {port or 'NO PORT'} · {connection_state}",
+                    fg=COLORS["text"] if online else COLORS["muted"],
+                )
+
+                values = tile["telemetry_values"]
+                laser_ok = status.get("laser_ok")
+                enable_switch = status.get("enable_switch")
+                measurement_switch = status.get("measurement_switch")
+                prf = status.get("prf_hz")
+                duty = status.get("duty_percent")
+                phase = status.get("phase")
+                temperature = status.get("temperature_c")
+                temperature_valid = status.get(
+                    "temperature_valid", isinstance(temperature, (int, float)),
+                )
+                display_values = {
+                    "laser_ok": ("OK" if laser_ok else "NOT OK") if has_status and isinstance(laser_ok, bool) else "—",
+                    "enable_switch": ("ON" if enable_switch else "OFF") if has_status and isinstance(enable_switch, bool) else "—",
+                    "measurement_switch": ("ON" if measurement_switch else "OFF") if has_status and isinstance(measurement_switch, bool) else "—",
+                    "prf_hz": f"{prf:g} Hz" if has_status and isinstance(prf, (int, float)) else "—",
+                    "duty_percent": f"{duty:g}%" if has_status and isinstance(duty, (int, float)) else "—",
+                    "phase": str(phase) if has_status and phase else "—",
+                    "temperature_c": f"{temperature:.1f} °C" if has_status and temperature_valid and isinstance(temperature, (int, float)) else "—",
+                }
+                for field, value in display_values.items():
+                    color = COLORS["text"]
+                    if field == "laser_ok" and value != "—":
+                        color = COLORS["green"] if laser_ok else COLORS["red"]
+                    values[field].config(text=value, fg=color)
+                key = f"{shelf}-{tile['position']}"
+                move = move_statuses.get(key, {})
+                state = move.get("state", "")
+                tile["move_label"].config(text=move.get("message", ""))
+                tile["move_button"].config(
+                    state="disabled" if state in {"connecting", "moving"} else "normal"
+                )
+            simulated = bool(self.zaber_controller and self.zaber_controller.mode == "simulated")
+            page["mode_label"].config(
+                text="ZABER SIMULATION · no hardware motion" if simulated else "ZABER REAL MODE",
+                fg=COLORS["yellow"] if simulated else COLORS["green"],
+            )
+
+            device_widgets = page["device_widgets"]
+            labmax = labmaxes.get(shelf)
+            if not labmax:
+                labmax_color, labmax_text = COLORS["gray"], "Not configured"
+            elif labmax.get("online"):
+                labmax_color = COLORS["green"]
+                power = labmax.get("power_w")
+                labmax_text = f"{power:.4g} W" if isinstance(power, (int, float)) else "Connected"
+            elif labmax.get("last_error"):
+                labmax_color, labmax_text = COLORS["red"], "Connection error"
+            else:
+                labmax_color = COLORS["yellow"]
+                labmax_text = f"{labmax.get('port', '—')} · waiting"
+            self._set_device_indicator(device_widgets["labmax"], labmax_color, labmax_text)
+
+            scope_map = self.scope_shelves.get(shelf)
+            scope_snapshot = scope_statuses.get(scope_map["scope_id"]) if scope_map else None
+            if not scope_map:
+                scope_color, scope_text = COLORS["gray"], "Not configured"
+            elif scope_snapshot and scope_snapshot.get("online"):
+                scope_color, scope_text = COLORS["green"], "SDK connected"
+            elif scope_snapshot and (
+                "unavailable" in scope_snapshot.get("message", "").lower()
+                or "sdk status" in scope_snapshot.get("message", "").lower()
+            ):
+                scope_color, scope_text = COLORS["red"], "SDK error"
+            else:
+                scope_color, scope_text = COLORS["yellow"], "Waiting for scope"
+            if scope_map:
+                channels = f"{scope_map['trigger_channel']}→{scope_map['waveform_channel']}"
+                scope_text = f"{channels} · {scope_text}"
+            self._set_device_indicator(device_widgets["scope"], scope_color, scope_text)
+
+            rail = rail_statuses.get(shelf)
+            if not rail:
+                rail_color, rail_text = COLORS["gray"], "Not configured"
+            elif simulated:
+                rail_color = COLORS["yellow"]
+                position_mm = rail.get("position_mm")
+                position_text = f"{position_mm:.3f} mm" if isinstance(position_mm, (int, float)) else "Position —"
+                rail_text = f"SIM · {position_text}"
+            elif rail.get("online"):
+                rail_color = COLORS["green"]
+                position_mm = rail.get("position_mm")
+                position_text = f"{position_mm:.3f} mm" if isinstance(position_mm, (int, float)) else "Position —"
+                homed_text = "homed" if rail.get("homed") else "needs home"
+                rail_text = f"{position_text} · {homed_text}"
+            elif rail.get("state") == "error":
+                rail_color, rail_text = COLORS["red"], "Connection error"
+            else:
+                rail_color, rail_text = COLORS["yellow"], "Checking rail…"
+            self._set_device_indicator(device_widgets["zaber"], rail_color, rail_text)
+
+            rail_busy = bool(rail and rail.get("state") in {"connecting", "moving", "homing"})
+            device_widgets["zaber"]["home_button"].config(
+                state="disabled" if not rail or rail_busy else "normal"
+            )
+            end_target = self.zaber_controller.end_target(shelf) if self.zaber_controller else None
+            device_widgets["zaber"]["end_button"].config(
+                state="disabled" if not rail or rail_busy or end_target is None else "normal"
+            )
+            device_widgets["zaber"]["end_hint"].config(
+                text=f"End target: {end_target:g} mm" if end_target is not None else "Set end_position_mm_by_shelf to enable End"
+            )
+
+    @staticmethod
+    def _set_device_indicator(widgets: dict, color: str, value: str) -> None:
+        widgets["light"].itemconfig(1, fill=color, outline=color)
+        widgets["label"].config(text=value)
+
+    def move_to_laser(self, shelf: int, position: int, laser: dict) -> None:
+        if not self.zaber_controller:
+            return
+        try:
+            accepted = self.zaber_controller.request_move(shelf, position, laser)
+        except (ValueError, RuntimeError) as exc:
+            messagebox.showerror("Zaber move unavailable", str(exc))
+            return
+        if self.data_store:
+            self.data_store.logger.info(
+                "Zaber move button selected shelf %d position %d (accepted=%s)",
+                shelf, position, accepted,
+            )
+            try:
+                self.data_store.save_event("zaber_move_requested", {
+                    "shelf": shelf, "position": position,
+                    "laser_serial_number": laser.get("laser_serial_number"),
+                    "target_location": laser.get("location"),
+                    "mode": self.zaber_controller.mode,
+                    "accepted": accepted,
+                })
+            except OSError:
+                self.data_store.logger.exception("Could not save Zaber move request")
+
+    def home_rail(self, shelf: int) -> None:
+        self._request_rail_action(shelf, "home")
+
+    def end_rail(self, shelf: int) -> None:
+        self._request_rail_action(shelf, "end")
+
+    def _request_rail_action(self, shelf: int, action: str) -> None:
+        if not self.zaber_controller:
+            return
+        try:
+            accepted = (
+                self.zaber_controller.request_home(shelf)
+                if action == "home" else self.zaber_controller.request_end(shelf)
+            )
+        except (ValueError, RuntimeError) as exc:
+            messagebox.showerror(f"Zaber {action.title()} unavailable", str(exc))
+            return
+        if self.data_store:
+            self.data_store.logger.info(
+                "Zaber %s requested for shelf %d (accepted=%s)", action, shelf, accepted
+            )
+            try:
+                self.data_store.save_event("zaber_rail_action_requested", {
+                    "shelf": shelf, "action": action,
+                    "mode": self.zaber_controller.mode, "accepted": accepted,
+                })
+            except OSError:
+                self.data_store.logger.exception("Could not save Zaber %s request", action)
 
     def close(self) -> None:
         if self._closing:
@@ -611,7 +1128,9 @@ class RackOverview(tk.Tk):
         self.after(50, self._finish_close_when_disconnected)
 
     def _wait_for_disconnects(self) -> None:
-        for monitor in (self.monitor, self.labmax_monitor, self.scope_monitor):
+        if self.zaber_controller:
+            self.zaber_controller.stop()
+        for monitor in (self.monitor, self.labmax_monitor, self.scope_monitor, self.zaber_controller):
             if monitor:
                 monitor.wait_stopped()
         self._shutdown_complete = True
@@ -645,6 +1164,20 @@ class RackOverview(tk.Tk):
             self.data_store.save_event("labmax_power", {"shelf": shelf, **sample})
         except OSError:
             self.data_store.logger.exception("Could not save LabMax sample for shelf %d", shelf)
+
+    def _record_zaber_status(self, key: str, status: dict) -> None:
+        if not self.data_store:
+            return
+        if status.get("state") == "error":
+            self.data_store.logger.error("Zaber move %s failed: %s", key, status.get("message"))
+        else:
+            self.data_store.logger.info("Zaber move %s: %s", key, status.get("message"))
+        try:
+            self.data_store.save_event("zaber_move_status", {
+                "laser_key": key, **status,
+            })
+        except OSError:
+            self.data_store.logger.exception("Could not save Zaber status for %s", key)
 
 
 def main() -> int:
