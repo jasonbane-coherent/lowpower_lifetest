@@ -1,0 +1,68 @@
+"""Configurable application logging and append-only telemetry storage."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+
+class LifetestDataStore:
+    def __init__(self, config_path: Path, settings: dict[str, Any]) -> None:
+        config_dir = config_path.resolve().parent
+        self.log_directory = self._resolve_directory(
+            config_dir, settings.get("log_directory", "logs")
+        )
+        self.data_directory = self._resolve_directory(
+            config_dir, settings.get("data_directory", "data")
+        )
+        self.log_directory.mkdir(parents=True, exist_ok=True)
+        self.data_directory.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+
+        level_name = str(settings.get("log_level", "DEBUG")).upper()
+        level = getattr(logging, level_name, logging.DEBUG)
+        if not isinstance(level, int):
+            level = logging.DEBUG
+        self.logger = logging.getLogger("lifetest")
+        self.logger.setLevel(level)
+        self.logger.propagate = False
+        for handler in list(self.logger.handlers):
+            self.logger.removeHandler(handler)
+            handler.close()
+        file_handler = logging.FileHandler(
+            self.log_directory / "lifetest.log", mode="a", encoding="utf-8"
+        )
+        file_handler.setLevel(level)
+        file_handler.setFormatter(logging.Formatter(
+            "%(asctime)s %(levelname)s [%(threadName)s] %(name)s: %(message)s"
+        ))
+        self.logger.addHandler(file_handler)
+        self.logger.info(
+            "Logging started at %s; telemetry directory: %s",
+            level_name, self.data_directory,
+        )
+
+    @staticmethod
+    def _resolve_directory(config_dir: Path, value: Any) -> Path:
+        raw = os.path.expandvars(os.path.expanduser(str(value).strip()))
+        path = Path(raw)
+        return path.resolve() if path.is_absolute() else (config_dir / path).resolve()
+
+    def save_event(self, category: str, payload: dict[str, Any]) -> None:
+        now = datetime.now().astimezone()
+        event = {
+            "timestamp": now.isoformat(timespec="milliseconds"),
+            "category": category,
+            **payload,
+        }
+        path = self.data_directory / f"telemetry-{now:%Y-%m-%d}.jsonl"
+        line = json.dumps(event, ensure_ascii=False, separators=(",", ":"), default=str)
+        with self._lock:
+            with path.open("a", encoding="utf-8", newline="\n") as stream:
+                stream.write(line + "\n")
+

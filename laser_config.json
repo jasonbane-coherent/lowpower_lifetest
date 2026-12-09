@@ -1,4 +1,9 @@
 {
+  "storage": {
+    "log_directory": "logs",
+    "data_directory": "data",
+    "log_level": "DEBUG"
+  },
   "lasers": [
     {
       "name": "Laser 1",
@@ -10,11 +15,12 @@
       "total_operating_hours": 0,
       "nominal_wavelength_nm": 980,
       "uno_http_port": 80,
-      "power_max_com_channel": "COM8",
+      "power_max_com_channel": "com10",
       "fall_time_high_percent": 80,
       "fall_time_low_percent": 20,
       "notes": "Example configuration; replace values before use.",
-      "future_fields": {}
+      "future_fields": {},
+      "arduino_com_port": "COM8"
     },
     {
       "name": "Laser 2",
@@ -25,17 +31,18 @@
       "configuration_name": "Lowpower baseline",
       "total_operating_hours": 0,
       "nominal_wavelength_nm": 980,
-      "power_max_com_channel": "COM11",
+      "power_max_com_channel": "",
       "fall_time_high_percent": 80,
       "fall_time_low_percent": 20,
       "notes": "Example configuration; replace values before use.",
-      "future_fields": {}
+      "future_fields": {},
+      "arduino_com_port": "COM11"
     },
     {
       "name": "Laser 3",
-      "rack": "",
-      "shelf": "",
-      "position": "",
+      "rack": "1",
+      "shelf": "3",
+      "position": "8",
       "laser_serial_number": "TRIDENT-0003",
       "configuration_name": "Lowpower baseline",
       "total_operating_hours": 0,
@@ -44,7 +51,40 @@
       "fall_time_high_percent": 80,
       "fall_time_low_percent": 20,
       "notes": "Example configuration; replace values before use.",
-      "future_fields": {}
+      "future_fields": {},
+      "arduino_com_port": ""
+    }
+  ],
+  "scopes": [
+    {
+      "scope_id": "PICO_4CH",
+      "serial_number": "",
+      "sdk_driver": "ps3000a",
+      "channels_by_shelf": {
+        "2": {
+          "trigger_channel": "C",
+          "waveform_channel": "D"
+        },
+        "3": {
+          "trigger_channel": "A",
+          "waveform_channel": "B"
+        }
+      },
+      "interface": "PicoSDK USB",
+      "model": "PicoScope 4-channel"
+    },
+    {
+      "scope_id": "PICO_2CH_TEST",
+      "serial_number": "IZ180/0050",
+      "sdk_driver": "ps3000a",
+      "channels_by_shelf": {
+        "1": {
+          "trigger_channel": "A",
+          "waveform_channel": "B"
+        }
+      },
+      "interface": "PicoSDK USB",
+      "model": "PicoScope 3205D"
     }
   ]
 }

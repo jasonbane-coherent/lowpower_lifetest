@@ -1,0 +1,46 @@
+# Runtime logs and append-only telemetry
+*.log
+*.jsonl
+
+# Images and other large generated media/data files
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+*.tif
+*.tiff
+*.webp
+*.ico
+*.mp4
+*.mov
+*.avi
+*.wav
+*.npy
+*.npz
+*.h5
+*.hdf5
+*.raw
+
+# Python cache and local environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Build output and compiled firmware artifacts
+build/
+dist/
+*.hex
+*.elf
+*.o
+*.a
+*.map
+
+# Operating system metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Configuration files, including JSON, remain trackable.
