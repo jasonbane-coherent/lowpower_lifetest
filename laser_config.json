@@ -4,6 +4,27 @@
     "data_directory": "data",
     "log_level": "DEBUG"
   },
+  "scope_live_view": {
+    "average_count": 50,
+    "update_interval_s": 1.0,
+    "horizontal_window_ms": 1.0,
+    "signal_min_v": 0.0,
+    "signal_max_v": 0.12,
+    "external_trigger_threshold_mv":20.0,
+    "external_trigger_edge": "rising",
+    "trigger_timeout_ms": 0,
+    "pre_trigger_percent": 10.0
+  },
+  "signal_generator": {
+    "waveform_csv": "data/SigGen_20261209.csv",
+    "frequency_hz": 1500.0,
+    "peak_to_peak_uv": 120000,
+    "offset_uv": 60000,
+    "trigger_source": "EXT_IN",
+    "trigger_edge": "rising",
+    "trigger_threshold_mv": 500.0,
+    "shots": 1
+  },
   "zaber": {
     "mode": "simulated",
     "baud_rate": 115200,
@@ -85,11 +106,11 @@
       "sdk_driver": "ps3000a",
       "channels_by_shelf": {
         "2": {
-          "trigger_channel": "C",
+          "trigger_channel": "EXT",
           "waveform_channel": "D"
         },
         "3": {
-          "trigger_channel": "A",
+          "trigger_channel": "EXT",
           "waveform_channel": "B"
         }
       },

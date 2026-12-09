@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import logging
 import os
+import re
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -65,4 +67,28 @@ class LifetestDataStore:
         with self._lock:
             with path.open("a", encoding="utf-8", newline="\n") as stream:
                 stream.write(line + "\n")
+
+    def save_laser_sample(
+        self, serial_number: str, measurement_type: str, value: float,
+        unit: str, uncertainty: float | None = None,
+    ) -> Path:
+        safe_serial = re.sub(r"[^A-Za-z0-9._-]+", "_", str(serial_number)).strip("._")
+        if not safe_serial:
+            raise ValueError("A laser serial number is required for per-laser data")
+        directory = self.data_directory / safe_serial
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "measurements.csv"
+        now = datetime.now().astimezone()
+        with self._lock:
+            needs_header = not path.exists() or path.stat().st_size == 0
+            with path.open("a", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream)
+                if needs_header:
+                    writer.writerow(("Time", "Type", "Value", "Unit", "Uncertainty"))
+                writer.writerow((
+                    now.strftime("%Y%m%d-%H%M%S.%f"), measurement_type,
+                    f"{float(value):.9g}", unit,
+                    "" if uncertainty is None else f"{float(uncertainty):.9g}",
+                ))
+        return path
 

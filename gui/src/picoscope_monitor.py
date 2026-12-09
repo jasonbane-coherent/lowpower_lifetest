@@ -19,6 +19,8 @@ POLL_INTERVAL_S = 3.0
 SERIAL_BUFFER_SIZE = 4096
 LOGGER = logging.getLogger("lifetest.picoscope")
 DRIVER_NAME = re.compile(r"^ps[0-9]{4}[a-z]?$", re.IGNORECASE)
+ACTIVE_SCOPE_IDS: set[str] = set()
+ACTIVE_SCOPE_LOCK = threading.RLock()
 
 
 @dataclass
@@ -92,16 +94,29 @@ class PicoScopeMonitor:
 
     def _poll_loop(self) -> None:
         while not self._stop.is_set():
-            for driver, scope_ids in self._drivers.items():
+            for driver, configured_scope_ids in self._drivers.items():
                 if self._stop.is_set():
                     break
+                with ACTIVE_SCOPE_LOCK:
+                    scope_ids = [
+                        scope_id for scope_id in configured_scope_ids
+                        if scope_id not in ACTIVE_SCOPE_IDS
+                    ]
+                if not scope_ids:
+                    continue
                 try:
                     serials = self._enumerate(driver)
                     LOGGER.debug("PicoSDK %s enumerated scopes: %s", driver, serials)
-                    self._apply_driver_result(driver, scope_ids, serials, "")
+                    self._apply_driver_result(
+                        driver, scope_ids, serials, "",
+                        allow_single_auto_match=len(configured_scope_ids) == 1,
+                    )
                 except Exception as exc:
                     LOGGER.exception("PicoSDK %s discovery failed", driver)
-                    self._apply_driver_result(driver, scope_ids, (), str(exc))
+                    self._apply_driver_result(
+                        driver, scope_ids, (), str(exc),
+                        allow_single_auto_match=len(configured_scope_ids) == 1,
+                    )
             self._stop.wait(self.poll_interval_s)
 
     @staticmethod
@@ -133,7 +148,8 @@ class PicoScopeMonitor:
         return serials[:max(0, count.value)]
 
     def _apply_driver_result(
-        self, driver: str, scope_ids: list[str], serials: tuple[str, ...], error: str
+        self, driver: str, scope_ids: list[str], serials: tuple[str, ...], error: str,
+        allow_single_auto_match: bool = False,
     ) -> None:
         now = time.time()
         with self._lock:
@@ -145,7 +161,7 @@ class PicoScopeMonitor:
                 elif expected:
                     online = expected in serials
                     message = "SDK available" if online else f"serial {expected} not found"
-                elif len(scope_ids) == 1 and len(serials) == 1:
+                elif allow_single_auto_match and len(serials) == 1:
                     online, message = True, f"SDK available · {serials[0]}"
                 elif serials:
                     online, message = False, f"{len(serials)} detected · assign serial"

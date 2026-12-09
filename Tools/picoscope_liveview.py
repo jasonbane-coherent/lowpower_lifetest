@@ -20,6 +20,9 @@ SAMPLES_PER_CAPTURE = 10000
 DISPLAY_POINTS = 1200
 PRE_TRIGGER_PERCENT = 2
 TRIGGER_LEVEL_V = 0.5
+EXTERNAL_TRIGGER_SOURCE = 4  # PS3000A_EXTERNAL
+EXTERNAL_TRIGGER_LEVEL_MV = 500
+AUTO_TRIGGER_MS = 100
 VOLTAGE_RANGE_INDEX = 8         # Approximately +/-10 V
 FALL_TIME_HIGH_PERCENT = 80
 FALL_TIME_LOW_PERCENT = 20
@@ -56,7 +59,14 @@ class PicoScopeLiveView:
         self._handle = c_int16()
         status = self._driver.ps3000aOpenUnit(byref(self._handle), None)
         if status != 0:
+            self._handle = None
             raise RuntimeError(f"PicoScope open failed (status 0x{status:08x})")
+        model_buffer = __import__("ctypes").create_string_buffer(64)
+        model_length = c_int16()
+        self._driver.ps3000aGetUnitInfo(self._handle, model_buffer, 64, byref(model_length), 3)
+        if "3205" not in model_buffer.value.decode(errors="replace"):
+            self.disconnect()
+            raise RuntimeError(f"Expected PicoScope 3205D, found {model_buffer.value.decode(errors='replace')}")
         self.trigger_level_v = trigger_level_v
         self._stop.clear()
         self._thread = threading.Thread(target=self._acquisition_loop, daemon=True)
@@ -104,9 +114,11 @@ class PicoScopeLiveView:
                 break
             timebase += 1
         ps.ps3000aSetChannel(handle, 0, 1, 1, VOLTAGE_RANGE_INDEX, 0.0)
-        ps.ps3000aSetSimpleTrigger(handle, 1, 0, int(self.trigger_level_v / 10.0 * 32767), 2, 0, 1000)
+        status = ps.ps3000aSetSimpleTrigger(handle, 1, EXTERNAL_TRIGGER_SOURCE, EXTERNAL_TRIGGER_LEVEL_MV, 2, 0, AUTO_TRIGGER_MS)
+        if status != 0: raise RuntimeError(f"PicoScope trigger failed (status 0x{status:08x})")
         buffer = (c_int16 * samples)()
-        ps.ps3000aSetDataBuffer(handle, 0, buffer, samples, 0, 0)
+        status = ps.ps3000aSetDataBuffer(handle, 0, buffer, samples, 0, 0)
+        if status != 0: raise RuntimeError(f"PicoScope buffer failed (status 0x{status:08x})")
         status = ps.ps3000aRunBlock(handle, pre_trigger, post_trigger, timebase, 0, None, 0, None, None)
         if status != 0: raise RuntimeError(f"PicoScope capture failed (status 0x{status:08x})")
         ready = c_int16()
