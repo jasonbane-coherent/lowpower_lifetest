@@ -44,3 +44,5 @@ Thumbs.db
 desktop.ini
 
 # Configuration files, including JSON, remain trackable.
+data/mso3034_ch3_waveform.csv
+data/mso3034_ch4_waveform.csv
