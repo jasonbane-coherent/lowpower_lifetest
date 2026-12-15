@@ -18,7 +18,8 @@
   - Device emits machine-readable JSON status once per second and state-change
     events as JSON objects.
   - Host commands: {"cmd":"HELLO"}, {"cmd":"GET_STATUS"},
-    {"cmd":"STOP"}, {"cmd":"SET_MEASUREMENT","value":true|false},
+    {"cmd":"STOP"}, {"cmd":"SET_RUN","value":true|false},
+    {"cmd":"SET_MEASUREMENT","value":true|false},
     {"cmd":"SET_SETPOINT","mode":"STEADY"|"MEASUREMENT",
      "value_c":number}.
   - Every command receives a JSON ACK or ERROR. Commands do not bypass
@@ -112,6 +113,12 @@ struct ModulationProfile {
 // Leave false until every value in this section has been deliberately reviewed.
 static const bool CONFIGURATION_VALUES_CONFIRMED = true;
 
+// TEST MODE WARNING:
+// true bypasses the physical Enable switch as a run permission. The digital
+// SET_RUN command and all other safety inputs/fault handling remain active.
+// Leave false for normal operation and powered-laser testing.
+static const bool TEST_MODE = true;
+
 /*
   HOW TO CHOOSE THE LIFE-TEST MODE
 
@@ -161,7 +168,7 @@ static const LtMode CONFIGURED_LT_MODE = LT_MODE_STEADY_STATE;
   connected and producing sensible readings before starting a life test.
 */
 static const TemperatureSource CONFIGURED_TEMPERATURE_SOURCE =
-    TEMPERATURE_SOURCE_LASER_PWM;
+    TEMPERATURE_SOURCE_THERMISTOR;
 // Retained for validation compatibility with the CSeries-derived settings.
 // This firmware always uses the JSON GUI protocol on USB Serial.
 static const SerialFormat CONFIGURED_SERIAL_FORMAT = SERIAL_HUMAN_READABLE;
@@ -445,6 +452,7 @@ static const uint16_t EEPROM_FORMAT_VERSION = 1U;
 static DebouncedSwitch gEnableSwitch = {};
 static DebouncedSwitch gMeasurementSwitch = {};
 static bool gGuiMeasurementRequest = false;
+static bool gDigitalRunRequest = false;
 static DebouncedSwitch gModSwitch = {};
 static bool gLaserOkRaw = false;
 static bool gTemperatureOkRaw = false;
@@ -1590,7 +1598,7 @@ static void handleEnableSwitch(uint32_t nowMs) {
     if (gRuntimeFault != RUNTIME_FAULT_NONE) gFaultResetArmed = true;
   }
 
-  if (gEnableSwitch.fell) {
+  if (gEnableSwitch.fell && !TEST_MODE) {
     const bool hadActiveRun = gRunRequested;
     gRunRequested = false;
     gCheckpointScheduleActive = false;
@@ -1605,7 +1613,8 @@ static void handleEnableSwitch(uint32_t nowMs) {
     }
   }
 
-  if (gEnableSwitch.rose && gStableEnableOffObserved) {
+  if (!TEST_MODE && gEnableSwitch.rose && gStableEnableOffObserved &&
+      gDigitalRunRequest) {
     if (gConfigurationFault) {
       emitEvent(F("CONFIGURATION_FAULT"));
       return;
@@ -1673,7 +1682,8 @@ static void determineControllerState(uint32_t nowMs) {
     gControllerState = STATE_CONFIGURATION_FAULT;
   } else if (gRuntimeFault != RUNTIME_FAULT_NONE) {
     gControllerState = STATE_RUNTIME_FAULT;
-  } else if (!gEnableSwitch.qualified || !gEnableSwitch.stableOn ||
+  } else if ((!TEST_MODE &&
+              (!gEnableSwitch.qualified || !gEnableSwitch.stableOn)) ||
              !gRunRequested) {
     gControllerState = STATE_WAITING_FOR_OFF_TO_ON;
   } else {
@@ -1739,7 +1749,7 @@ static AccountingCategory categoryForCurrentOutputs() {
     return ACCOUNT_POWER_HEATING;
   }
   if (gControllerState == STATE_POWER_CYCLING_COOLING &&
-      gRunRequested && gEnableSwitch.stableOn) {
+      gRunRequested && (TEST_MODE || gEnableSwitch.stableOn)) {
     return ACCOUNT_POWER_COOLING;
   }
   if (gControllerState == STATE_MEASUREMENT_MODE &&
@@ -1917,6 +1927,12 @@ static void printJsonStatus(const char *type) {
   Serial.print(F(",\"setpoint_c\":")); printJsonFloatOrNull(activeSetpointC(), 2);
   Serial.print(F(",\"enable_switch\":"));
   Serial.print(gEnableSwitch.qualified && gEnableSwitch.stableOn ? F("true") : F("false"));
+  Serial.print(F(",\"test_mode\":"));
+  Serial.print(TEST_MODE ? F("true") : F("false"));
+  Serial.print(F(",\"digital_run_request\":"));
+  Serial.print(gDigitalRunRequest ? F("true") : F("false"));
+  Serial.print(F(",\"run_requested\":"));
+  Serial.print(gRunRequested ? F("true") : F("false"));
   Serial.print(F(",\"measurement_switch\":"));
   Serial.print((gMeasurementSwitch.qualified && gMeasurementSwitch.stableOn) || gGuiMeasurementRequest
                    ? F("true") : F("false"));
@@ -2025,6 +2041,7 @@ static void handleSerialCommand(char *line, uint32_t nowMs) {
   }
   if (strcmp(command, "STOP") == 0) {
     gGuiMeasurementRequest = false;
+    gDigitalRunRequest = false;
     digitalWrite(PIN_CONTROL_ENABLE, LOW);
     digitalWrite(PIN_MODULATION, LOW);
     gControlEnableCommanded = false;
@@ -2035,14 +2052,43 @@ static void handleSerialCommand(char *line, uint32_t nowMs) {
     emitEvent(F("GUI_STOP"));
     return;
   }
+  if (strcmp(command, "SET_RUN") == 0) {
+    char *value = findJsonValue(line, "value");
+    bool enabled = false;
+    if (!value || !parseJsonBool(value, enabled)) {
+      printJsonReply("ERROR", command, false, "value_must_be_boolean"); return;
+    }
+    gDigitalRunRequest = enabled;
+    if (!enabled) {
+      gRunRequested = false;
+      gCheckpointScheduleActive = false;
+      gStartupFeedbackQualified = false;
+      gPowerPhaseInitialized = false;
+      resetPid(nowMs);
+      printJsonReply("ACK", command, true, "digital_run_request_off");
+      return;
+    }
+    if ((!TEST_MODE && (!gEnableSwitch.qualified || !gEnableSwitch.stableOn)) ||
+        gRuntimeFault != RUNTIME_FAULT_NONE || gConfigurationFault) {
+      printJsonReply("ACK", command, true, "digital_run_request_on_waiting_for_interlocks");
+      return;
+    }
+    beginNewRun(nowMs);
+    printJsonReply("ACK", command, true, TEST_MODE
+                                      ? "test_mode_run_requested"
+                                      : "run_requested_both_permissions_on");
+    return;
+  }
   if (strcmp(command, "SET_MEASUREMENT") == 0) {
     char *value = findJsonValue(line, "value");
     bool enabled = false;
     if (!value || !parseJsonBool(value, enabled)) {
       printJsonReply("ERROR", command, false, "value_must_be_boolean"); return;
     }
-    if (enabled && (!gEnableSwitch.qualified || !gEnableSwitch.stableOn ||
-                    !gStableEnableOffObserved || gRuntimeFault != RUNTIME_FAULT_NONE ||
+    if (enabled && ((!TEST_MODE &&
+                     (!gEnableSwitch.qualified || !gEnableSwitch.stableOn ||
+                      !gStableEnableOffObserved)) ||
+                    gRuntimeFault != RUNTIME_FAULT_NONE ||
                     gConfigurationFault)) {
       printJsonReply("ERROR", command, false, "physical_enable_or_safety_interlock"); return;
     }
@@ -2385,7 +2431,7 @@ void loop() {
   updateDebouncedSwitch(gEnableSwitch, PIN_ENABLE_SWITCH, nowMs);
   updateDebouncedSwitch(gMeasurementSwitch, PIN_MEASUREMENT_SWITCH, nowMs);
   updateDebouncedSwitch(gModSwitch, PIN_MOD_SWITCH, nowMs);
-  if (!gEnableSwitch.qualified || !gEnableSwitch.stableOn) {
+  if (!TEST_MODE && (!gEnableSwitch.qualified || !gEnableSwitch.stableOn)) {
     gGuiMeasurementRequest = false;
   }
   gLaserOkRaw = digitalRead(PIN_LASER_OK) == HIGH;

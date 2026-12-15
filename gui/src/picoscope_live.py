@@ -30,7 +30,7 @@ DEFAULT_CAPTURE = {
     "horizontal_window_ms": 1.0,
     "signal_min_v": 0.0,
     "signal_max_v": 0.12,
-    "external_trigger_threshold_mv": 500.0,
+    "external_trigger_threshold_mv": 80.0,
     "external_trigger_edge": "rising",
     "trigger_timeout_ms": 0,
     "pre_trigger_percent": 2.0,
@@ -42,8 +42,8 @@ DEFAULT_SIGNAL_GENERATOR = {
     "offset_uv": 60_000,
     "trigger_source": "EXT_IN",
     "trigger_edge": "rising",
-    "trigger_threshold_mv": 500.0,
-    "shots": 1,
+    "trigger_threshold_mv": 1000.0,
+    "shots": 2,
 }
 
 
@@ -143,7 +143,18 @@ class PicoScopeLiveMonitor:
 
     def signal_generator_settings_for(self, scope_id: str) -> dict[str, Any]:
         worker = self._workers.get(scope_id)
-        return dict(self.signal_generator_settings) if worker else {}
+        if not worker:
+            return {}
+        settings = dict(self.signal_generator_settings)
+        if settings.get("trigger_edge") is None:
+            settings["trigger_edge"] = self.capture_settings.get(
+                "external_trigger_edge", "rising"
+            )
+        if settings.get("trigger_threshold_mv") is None:
+            settings["trigger_threshold_mv"] = self.capture_settings.get(
+                "external_trigger_threshold_mv", 80.0
+            )
+        return settings
 
     @property
     def _snapshots(self) -> dict[str, LiveCaptureSnapshot]:
@@ -152,11 +163,16 @@ class PicoScopeLiveMonitor:
     def start_live(
         self, scope_id: str, owner: str, shelf: int, channel: str,
         laser_serial: str, trigger_channel: str = "EXT",
+        trigger_edge: str | None = None,
+        trigger_threshold_mv: float | None = None,
     ) -> tuple[bool, str]:
         worker = self._workers.get(scope_id)
         if not worker:
             return False, f"Scope {scope_id} is not configured"
-        return worker.request_live(owner, shelf, channel, laser_serial, trigger_channel)
+        return worker.request_live(
+            owner, shelf, channel, laser_serial, trigger_channel,
+            trigger_edge, trigger_threshold_mv,
+        )
 
     def stop_live(self, scope_id: str, owner: str) -> None:
         worker = self._workers.get(scope_id)
@@ -205,21 +221,27 @@ class _ScopeWorker(threading.Thread):
         self.snapshot = LiveCaptureSnapshot(scope_id=scope_id)
 
     def request_live(self, owner: str, shelf: int, channel: str,
-                     laser_serial: str, trigger_channel: str) -> tuple[bool, str]:
+                     laser_serial: str, trigger_channel: str,
+                     trigger_edge: str | None,
+                     trigger_threshold_mv: float | None) -> tuple[bool, str]:
         channel = str(channel).strip().upper()
         if channel not in {"A", "B", "C", "D"}:
             return False, f"Invalid waveform channel {channel!r}"
         trigger_channel = str(trigger_channel or "EXT").strip().upper()
         if trigger_channel not in {"A", "B", "C", "D", "EXT"}:
             return False, f"Invalid trigger channel {trigger_channel!r}"
-        if trigger_channel == channel:
-            return False, "Trigger and waveform need separate analog channels to display both traces"
+        edge_value = str(trigger_edge or "").strip().lower() or None
+        if edge_value not in {None, "rising", "falling"}:
+            return False, f"Invalid trigger edge {trigger_edge!r}"
+        threshold_value = None if trigger_threshold_mv is None else float(trigger_threshold_mv)
         with self._state_lock:
             if self._request and self._request["owner"] != owner:
                 return False, f"Scope is already streaming for {self._request['owner']}"
             self._request = {
                 "owner": owner, "shelf": shelf, "channel": channel,
                 "trigger_channel": trigger_channel,
+                "trigger_edge": edge_value,
+                "trigger_threshold_mv": threshold_value,
                 "laser_serial": laser_serial,
             }
             self.capture_cancel.clear()
@@ -424,7 +446,11 @@ class _ScopeWorker(threading.Thread):
             raise RuntimeError(f"Trigger channel {trigger_name} is unavailable on this scope")
 
         range_id = ps.PS3000A_RANGE["PS3000A_100MV"]
-        trigger_range_id = ps.PS3000A_RANGE["PS3000A_5V"] if trigger_channel is not None else None
+        same_analog_channel = trigger_channel == channel
+        trigger_range_id = (
+            range_id if same_analog_channel else
+            ps.PS3000A_RANGE["PS3000A_5V"] if trigger_channel is not None else None
+        )
         coupling = ps.PS3000A_COUPLING["PS3000A_DC"]
         minimum_offset, maximum_offset = ctypes.c_float(), ctypes.c_float()
         status = ps.ps3000aGetAnalogueOffset(
@@ -458,9 +484,30 @@ class _ScopeWorker(threading.Thread):
             if status != 0:
                 raise RuntimeError(f"Could not configure channel {chr(65 + index)} (status 0x{status:08x})")
 
-        threshold_mv = float(self.owner.capture_settings["external_trigger_threshold_mv"])
-        threshold_counts = int(round(threshold_mv / 5000.0 * 32767.0))
-        edge = str(self.owner.capture_settings["external_trigger_edge"]).strip().lower()
+        threshold_mv = float(
+            request.get("trigger_threshold_mv")
+            if request.get("trigger_threshold_mv") is not None else
+            self.owner.capture_settings["external_trigger_threshold_mv"]
+        )
+        if same_analog_channel:
+            # The ADC values are offset by the channel's analogOffset. Convert the
+            # requested input voltage back into ADC coordinates before configuring
+            # the trigger. Otherwise an 80 mV trigger with a -60 mV channel offset
+            # is interpreted as roughly 140 mV and can never be reached.
+            waveform_full_scale_mv = (
+                100.0 if range_id == ps.PS3000A_RANGE["PS3000A_100MV"] else 200.0
+            )
+            threshold_counts = int(round(
+                (threshold_mv / 1000.0 + offset)
+                / (waveform_full_scale_mv / 1000.0) * 32767.0
+            ))
+        else:
+            threshold_counts = int(round(threshold_mv / 5000.0 * 32767.0))
+        threshold_counts = max(-32767, min(32767, threshold_counts))
+        edge = str(
+            request.get("trigger_edge") or
+            self.owner.capture_settings["external_trigger_edge"]
+        ).strip().lower()
         direction_name = "PS3000A_FALLING" if edge == "falling" else "PS3000A_RISING"
         status = ps.ps3000aSetSimpleTrigger(
             self._handle, 1,
@@ -513,7 +560,7 @@ class _ScopeWorker(threading.Thread):
             raise RuntimeError(f"Could not set rapid-block average count (status 0x{status:08x})")
 
         capture_channels = [channel]
-        if trigger_channel is not None:
+        if trigger_channel is not None and trigger_channel != channel:
             capture_channels.append(trigger_channel)
         buffers: dict[int, list] = {capture_channel: [] for capture_channel in capture_channels}
         ratio_none = ps.PS3000A_RATIO_MODE["PS3000A_RATIO_MODE_NONE"]
@@ -679,11 +726,22 @@ class _ScopeWorker(threading.Thread):
         trigger_source_name = str(settings.get("trigger_source", "EXT_IN")).strip().upper()
         if trigger_source_name != "EXT_IN":
             raise RuntimeError("The test signal generator trigger source must be EXT_IN")
-        trigger_edge = str(settings.get("trigger_edge", "rising")).strip().lower()
+        request = self._request_copy() or {}
+        trigger_edge = str(
+            request.get("trigger_edge")
+            or settings.get("trigger_edge")
+            or self.owner.capture_settings.get("external_trigger_edge", "rising")
+        ).strip().lower()
         if trigger_edge not in {"rising", "falling"}:
             raise RuntimeError("Signal generator trigger_edge must be rising or falling")
         shots = max(1, int(settings.get("shots", 1)))
-        trigger_threshold_mv = float(settings.get("trigger_threshold_mv", 500.0))
+        trigger_threshold_mv = float(
+            request.get("trigger_threshold_mv")
+            if request.get("trigger_threshold_mv") is not None
+            else settings.get("trigger_threshold_mv")
+            if settings.get("trigger_threshold_mv") is not None
+            else self.owner.capture_settings.get("external_trigger_threshold_mv", 80.0)
+        )
         trigger_threshold_counts = int(round(trigger_threshold_mv / 5000.0 * 32767.0))
         status = ps.ps3000aSigGenFrequencyToPhase(
             self._handle, ctypes.c_double(frequency), 0, len(normalized), ctypes.byref(phase),

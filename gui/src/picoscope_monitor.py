@@ -97,26 +97,29 @@ class PicoScopeMonitor:
             for driver, configured_scope_ids in self._drivers.items():
                 if self._stop.is_set():
                     break
+                # Keep discovery serialized with live OpenUnit/CloseUnit calls.
+                # The registry check alone is not enough: a live worker can begin
+                # opening the scope immediately after discovery's check.
                 with ACTIVE_SCOPE_LOCK:
                     scope_ids = [
                         scope_id for scope_id in configured_scope_ids
                         if scope_id not in ACTIVE_SCOPE_IDS
                     ]
-                if not scope_ids:
-                    continue
-                try:
-                    serials = self._enumerate(driver)
-                    LOGGER.debug("PicoSDK %s enumerated scopes: %s", driver, serials)
-                    self._apply_driver_result(
-                        driver, scope_ids, serials, "",
-                        allow_single_auto_match=len(configured_scope_ids) == 1,
-                    )
-                except Exception as exc:
-                    LOGGER.exception("PicoSDK %s discovery failed", driver)
-                    self._apply_driver_result(
-                        driver, scope_ids, (), str(exc),
-                        allow_single_auto_match=len(configured_scope_ids) == 1,
-                    )
+                    if not scope_ids:
+                        continue
+                    try:
+                        serials = self._enumerate(driver)
+                        LOGGER.debug("PicoSDK %s enumerated scopes: %s", driver, serials)
+                        self._apply_driver_result(
+                            driver, scope_ids, serials, "",
+                            allow_single_auto_match=len(configured_scope_ids) == 1,
+                        )
+                    except Exception as exc:
+                        LOGGER.exception("PicoSDK %s discovery failed", driver)
+                        self._apply_driver_result(
+                            driver, scope_ids, (), str(exc),
+                            allow_single_auto_match=len(configured_scope_ids) == 1,
+                        )
             self._stop.wait(self.poll_interval_s)
 
     @staticmethod
@@ -141,6 +144,10 @@ class PicoScopeMonitor:
             ctypes.byref(count), ctypes.cast(serial_buffer, ctypes.c_char_p),
             ctypes.byref(serial_length),
         )
+        # PicoSDK returns PICO_NOT_FOUND (0x3) when no scope is currently
+        # available. That is an ordinary offline state, not an SDK exception.
+        if status == 0x00000003:
+            return ()
         if status != 0:
             raise RuntimeError(f"{driver_name} SDK status 0x{status:08x}")
         raw = serial_buffer.value.decode("ascii", errors="replace")

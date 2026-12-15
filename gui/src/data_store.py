@@ -44,9 +44,30 @@ class LifetestDataStore:
             "%(asctime)s %(levelname)s [%(threadName)s] %(name)s: %(message)s"
         ))
         self.logger.addHandler(file_handler)
+        warning_log_name = str(
+            settings.get("warning_error_log_file", "lifetest_warnings_errors.log")
+        ).strip() or "lifetest_warnings_errors.log"
+        warning_log_path = Path(os.path.expandvars(os.path.expanduser(warning_log_name)))
+        if not warning_log_path.is_absolute():
+            warning_log_path = self.log_directory / warning_log_path
+        warning_log_path = warning_log_path.resolve()
+        debug_log_path = (self.log_directory / "lifetest.log").resolve()
+        if os.path.normcase(str(warning_log_path)) == os.path.normcase(str(debug_log_path)):
+            file_handler.close()
+            self.logger.removeHandler(file_handler)
+            raise ValueError("warning_error_log_file must be different from lifetest.log")
+        warning_log_path.parent.mkdir(parents=True, exist_ok=True)
+        warning_handler = logging.FileHandler(
+            warning_log_path, mode="a", encoding="utf-8"
+        )
+        warning_handler.setLevel(logging.WARNING)
+        warning_handler.setFormatter(logging.Formatter(
+            "%(asctime)s %(levelname)s [%(threadName)s] %(name)s: %(message)s"
+        ))
+        self.logger.addHandler(warning_handler)
         self.logger.info(
-            "Logging started at %s; telemetry directory: %s",
-            level_name, self.data_directory,
+            "Logging started at %s; debug log: %s; warning/error log: %s; telemetry directory: %s",
+            level_name, debug_log_path, warning_log_path, self.data_directory,
         )
 
     @staticmethod

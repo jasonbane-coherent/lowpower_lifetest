@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
 import threading
 import time
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from typing import Any
 from collections.abc import Callable
@@ -24,6 +26,8 @@ class PortSnapshot:
     connected: bool = False
     online: bool = False
     status: dict[str, Any] = field(default_factory=dict)
+    last_reply: dict[str, Any] = field(default_factory=dict)
+    last_reply_time: float | None = None
     last_message_time: float | None = None
     last_error: str = ""
     rx_bytes: int = 0
@@ -50,6 +54,8 @@ class _PortWorker(threading.Thread):
         self.buffer = bytearray()
         self.last_request = 0.0
         self.ever_connected = False
+        self.command_queue: queue.Queue[tuple[dict[str, Any], bool]] = queue.Queue()
+        self.pending_replies: deque[tuple[str, bool]] = deque()
 
     def run(self) -> None:
         if serial is None:
@@ -78,6 +84,12 @@ class _PortWorker(threading.Thread):
 
     def _read_loop(self) -> None:
         while not self.stop_event.is_set() and self.connection:
+            while True:
+                try:
+                    message, track_response = self.command_queue.get_nowait()
+                except queue.Empty:
+                    break
+                self._send_now(message, track_response)
             waiting = self.connection.in_waiting
             chunk = self.connection.read(min(max(waiting, 1), 512))
             if chunk:
@@ -102,20 +114,34 @@ class _PortWorker(threading.Thread):
             self.owner._error(self.port, "received non-JSON serial line")
             return
         if isinstance(message, dict):
+            if message.get("type") in {"ACK", "ERROR"}:
+                command_name = str(message.get("cmd", ""))
+                for index, (pending_command, track_response) in enumerate(self.pending_replies):
+                    if pending_command == command_name:
+                        del self.pending_replies[index]
+                        if track_response:
+                            self.owner._reply(self.port, message)
+                        break
             self.owner._message(self.port, message)
 
-    def send(self, message: dict[str, Any]) -> bool:
+    def send(self, message: dict[str, Any], track_response: bool = False) -> bool:
         if not self.connection or not self.connection.is_open:
             return False
+        self.command_queue.put((dict(message), track_response))
+        return True
+
+    def _send_now(self, message: dict[str, Any], track_response: bool) -> None:
         payload = (json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8")
         try:
             count = self.connection.write(payload)
             self.owner._transmitted(self.port, count)
             LOGGER.debug("Arduino %s TX: %s", self.port, payload.decode("utf-8").strip())
-            return count == len(payload)
+            if count != len(payload):
+                raise OSError(f"short serial write ({count}/{len(payload)} bytes)")
+            self.pending_replies.append((str(message.get("cmd", "")), track_response))
         except Exception as exc:
             self.owner._error(self.port, str(exc))
-            return False
+            raise
 
     def _close(self) -> None:
         if self.connection:
@@ -124,6 +150,12 @@ class _PortWorker(threading.Thread):
             except Exception:
                 pass
             self.connection = None
+        while True:
+            try:
+                self.command_queue.get_nowait()
+            except queue.Empty:
+                break
+        self.pending_replies.clear()
 
 
 class ArduinoMonitor:
@@ -172,9 +204,10 @@ class ArduinoMonitor:
                 result[port] = item
             return result
 
-    def send(self, port: str, command: dict[str, Any]) -> bool:
+    def send(self, port: str, command: dict[str, Any],
+             track_response: bool = False) -> bool:
         worker = self._workers.get(port)
-        return worker.send(command) if worker else False
+        return worker.send(command, track_response) if worker else False
 
     def _with(self, port: str, update) -> None:
         with self._lock:
@@ -219,3 +252,9 @@ class ArduinoMonitor:
                 self.on_status(port, message)
             except Exception:
                 LOGGER.exception("Arduino status callback failed for %s", port)
+
+    def _reply(self, port: str, message: dict[str, Any]) -> None:
+        def update(snapshot: PortSnapshot) -> None:
+            snapshot.last_reply = dict(message)
+            snapshot.last_reply_time = time.time()
+        self._with(port, update)

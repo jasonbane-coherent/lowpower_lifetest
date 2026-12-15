@@ -2,12 +2,13 @@
   "storage": {
     "log_directory": "logs",
     "data_directory": "data",
-    "log_level": "DEBUG"
+    "log_level": "DEBUG",
+    "warning_error_log_file": "lifetest_warnings_errors.log"
   },
   "scope_live_view": {
-    "average_count": 50,
-    "update_interval_s": 1.0,
-    "horizontal_window_ms": 1.0,
+    "average_count": 1,
+    "update_interval_s": 0.05,
+    "horizontal_window_ms": 1.5,
     "signal_min_v": 0.0,
     "signal_max_v": 0.12,
     "external_trigger_threshold_mv":20.0,
@@ -21,8 +22,6 @@
     "peak_to_peak_uv": 120000,
     "offset_uv": 60000,
     "trigger_source": "EXT_IN",
-    "trigger_edge": "rising",
-    "trigger_threshold_mv": 500.0,
     "shots": 1
   },
   "zaber": {
@@ -31,9 +30,9 @@
     "simulated_move_delay_s": 0.4,
     "position_poll_interval_s": 2.0,
     "end_position_mm_by_shelf": {
-      "1": null,
-      "2": null,
-      "3": null
+      "1": 10000,
+      "2": 10000,
+      "3": 10000
     }
   },
   "lasers": [
@@ -124,6 +123,8 @@
       "channels_by_shelf": {
         "1": {
           "trigger_channel": "A",
+          "trigger_edge": "rising",
+          "trigger_threshold_mv": 80.0,
           "waveform_channel": "B"
         }
       },

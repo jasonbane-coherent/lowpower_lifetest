@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 import ctypes
@@ -41,6 +42,7 @@ COLORS = {
     "yellow": "#f4bd4f",
     "red": "#fa6875",
     "gray": "#667386",
+    "magenta": "#d946ef",
 }
 UI_REFRESH_MS = 500
 SHELF_PAGE_MODE = "zoomed"  # Options: "zoomed", "fullscreen", "windowed".
@@ -267,21 +269,19 @@ class HistoryPlot(tk.Frame):
         else:
             x, y = coords
             canvas.create_oval(x - 3, y - 3, x + 3, y + 3, fill=COLORS["blue"], outline="")
-        tick_count = min(5, max(2, (right - left) // 100 + 1), len(self.points))
-        tick_indices = sorted({
-            round(index * (len(self.points) - 1) / max(tick_count - 1, 1))
-            for index in range(tick_count)
-        })
-        previous_label = None
-        for point_index in tick_indices:
-            x = left + point_index / denom * (right - left)
+        # Prefer labels at the start, middle, and end of the plotted range.
+        tick_indices = sorted({0, len(self.points) // 2, len(self.points) - 1})
+        for tick_position, point_index in enumerate(tick_indices):
             label = _history_date_label(self.points[point_index][0])
-            if label == previous_label:
-                continue
+            x = left + point_index / denom * (right - left)
+            anchor = "n"
+            if tick_position == 0 and len(tick_indices) > 1:
+                anchor = "nw"
+            elif tick_position == len(tick_indices) - 1 and len(tick_indices) > 1:
+                anchor = "ne"
             canvas.create_line(x, bottom, x, bottom + 4, fill=COLORS["muted"])
             canvas.create_text(x, bottom + 7, text=label, fill=COLORS["muted"],
-                               anchor="n", font=("Segoe UI", 8))
-            previous_label = label
+                               anchor=anchor, font=("Segoe UI", 8))
         canvas.create_text(right, top - 12, text=f"{len(values)} samples",
                            fill=COLORS["muted"], anchor="ne", font=("Segoe UI", 8))
 
@@ -434,11 +434,13 @@ class RackOverview(tk.Tk):
         self.laser_widgets: dict[tuple[int, int], dict[str, tk.Widget]] = {}
         self.labmax_widgets: dict[int, tuple[tk.Canvas, tk.Label]] = {}
         self.scope_widgets: dict[int, tuple[tk.Canvas, tk.Label]] = {}
+        self.zaber_widgets: dict[int, tuple[tk.Canvas, tk.Label]] = {}
         self.scope_shelves: dict[int, dict] = {}
         self.shelf_pages: dict[int, dict] = {}
         self._closing = False
         self._shutdown_complete = False
         self._refresh_started = False
+        self._device_online_state: dict[str, bool] = {}
         self._io_sample_time = time.monotonic()
         self._io_last_rx = 0
         self._io_last_tx = 0
@@ -546,10 +548,13 @@ class RackOverview(tk.Tk):
                     )
                     self.scope_widgets[shelf] = (light, text)
             else:
-                tk.Label(
-                    card, text=subtitle, bg=COLORS["tile"], fg=COLORS["muted"],
-                    font=("Segoe UI", 9),
-                ).pack(anchor="w", padx=(15, 0), pady=(2, 0))
+                for shelf in range(1, 4):
+                    shelf_row = tk.Frame(card, bg=COLORS["tile"])
+                    shelf_row.pack(fill="x", pady=(3, 0))
+                    light, text = self._indicator_text(
+                        shelf_row, f"Shelf {shelf}", COLORS["gray"], "Position —"
+                    )
+                    self.zaber_widgets[shelf] = (light, text)
 
         tk.Frame(self.instrument_panel, bg=COLORS["border"], height=1).pack(fill="x", pady=9)
         tk.Label(
@@ -753,6 +758,8 @@ class RackOverview(tk.Tk):
                     "serial_number": str(scope.get("serial_number", scope.get("scope_serial_number", ""))).strip(),
                     "trigger_channel": str(assignment.get("trigger_channel", "")).upper(),
                     "waveform_channel": str(assignment.get("waveform_channel", "")).upper(),
+                    "trigger_edge": str(assignment.get("trigger_edge", "")).strip().lower(),
+                    "trigger_threshold_mv": assignment.get("trigger_threshold_mv"),
                 }
         return result
 
@@ -823,6 +830,7 @@ class RackOverview(tk.Tk):
         snapshots = self.monitor.snapshots() if self.monitor else {}
         labmaxes = self.labmax_monitor.snapshots() if self.labmax_monitor else {}
         scope_statuses = self.scope_monitor.snapshots() if self.scope_monitor else {}
+        self._log_device_disconnects(snapshots, labmaxes, scope_statuses)
         rx_total = tx_total = online = configured = 0
         for widgets in self.laser_widgets.values():
             port = widgets.get("port", "")
@@ -905,6 +913,31 @@ class RackOverview(tk.Tk):
                     state = f"set SN {serial_hint}".strip()
             light.itemconfig(1, fill=color, outline=color)
             text.config(text=f"Shelf {shelf} {trigger}→{waveform} · {state}")
+
+        rail_statuses = self.zaber_controller.rail_snapshots() if self.zaber_controller else {}
+        simulated_rails = bool(
+            self.zaber_controller and self.zaber_controller.mode == "simulated"
+        )
+        for shelf, (light, text) in self.zaber_widgets.items():
+            rail = rail_statuses.get(shelf)
+            if not rail:
+                color, value = COLORS["gray"], "Position —"
+            else:
+                position = rail.get("position_mm")
+                position_text = (
+                    f"{position:.3f} mm" if isinstance(position, (int, float)) else "Position —"
+                )
+                if simulated_rails:
+                    color, value = COLORS["magenta"], f"SIM · {position_text}"
+                elif rail.get("online"):
+                    homed_text = "homed" if rail.get("homed") else "needs home"
+                    color, value = COLORS["green"], f"{position_text} · {homed_text}"
+                elif rail.get("state") == "error":
+                    color, value = COLORS["red"], "Connection error"
+                else:
+                    color, value = COLORS["yellow"], "Checking rail…"
+            light.itemconfig(1, fill=color, outline=color)
+            text.config(text=f"Shelf {shelf} · {value}")
 
         self._refresh_shelf_pages(snapshots, labmaxes, scope_statuses)
 
@@ -1049,6 +1082,24 @@ class RackOverview(tk.Tk):
             if tile_data.get("laser"):
                 page["tiles"].append(tile_data)
 
+    def open_laser_shortcut(self, shelf: int, position: int) -> None:
+        for laser in self.config_data.get("lasers", []):
+            try:
+                matches = (
+                    int(laser.get("shelf", 0)) == shelf
+                    and int(laser.get("position", 0)) == position
+                )
+            except (TypeError, ValueError):
+                matches = False
+            if matches:
+                self.open_laser_page(shelf, position, laser)
+                return
+        messagebox.showerror(
+            "Laser not found",
+            f"No configured laser at shelf {shelf}, position {position}.",
+            parent=self,
+        )
+
     def close_shelf_page(self, shelf: int) -> None:
         page = self.shelf_pages.pop(shelf, None)
         if page and page["window"].winfo_exists():
@@ -1185,9 +1236,9 @@ class RackOverview(tk.Tk):
 
         content = tk.Frame(body, bg=COLORS["background"])
         content.pack(fill="both", expand=True)
-        content.grid_columnconfigure(0, weight=10, uniform="details")
-        content.grid_columnconfigure(1, weight=8, uniform="details")
-        content.grid_columnconfigure(2, weight=10, uniform="details")
+        content.grid_columnconfigure(0, weight=100, uniform="details")
+        content.grid_columnconfigure(1, weight=63, uniform="details")
+        content.grid_columnconfigure(2, weight=107, uniform="details")
         content.grid_rowconfigure(0, weight=1, uniform="detail-rows")
         content.grid_rowconfigure(1, weight=2, uniform="detail-rows")
 
@@ -1259,37 +1310,98 @@ class RackOverview(tk.Tk):
         )
         live_power_value.pack(side="left", padx=(6, 0))
         live_power_info = tk.Label(
-            power_line, text="Waiting for shelf meter", bg=COLORS["panel"],
+            power_line, text="—", bg=COLORS["panel"],
             fg=COLORS["muted"], font=("Segoe UI", 8), anchor="w", justify="left",
             wraplength=360,
         )
         live_power_info.pack(side="left", padx=(8, 0), fill="x", expand=True)
 
         tk.Label(
-            instruments, text="LASER CONFIGURATION", bg=COLORS["background"],
+            instruments, text="ARDUINO CONTROL", bg=COLORS["background"],
             fg=COLORS["muted"], font=("Segoe UI", 10, "bold"),
         ).grid(row=0, column=0, sticky="w", pady=(0, 4))
-        config_panel = tk.Frame(instruments, bg=COLORS["panel"], padx=10, pady=7)
-        config_panel.grid(row=1, column=0, sticky="nsew")
-        for key, value in laser.items():
-            display_value = json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else str(value)
-            row = tk.Frame(config_panel, bg=COLORS["panel"])
-            row.pack(fill="x", pady=1)
-            tk.Label(
-                row, text=f"{key.replace('_', ' ').title()}: ", width=20,
-                bg=COLORS["panel"], fg=COLORS["muted"],
-                font=("Segoe UI", 8, "bold"), anchor="w",
-            ).pack(side="left", anchor="n")
-            tk.Label(
-                row, text=display_value, bg=COLORS["panel"], fg=COLORS["text"],
-                font=("Segoe UI", 8), anchor="w", justify="left", wraplength=330,
-            ).pack(side="left", fill="x", expand=True)
+        control_panel = tk.Frame(instruments, bg=COLORS["panel"], padx=10, pady=8)
+        control_panel.grid(row=1, column=0, sticky="nsew")
+        control_panel.grid_columnconfigure(1, weight=1)
+        tk.Label(
+            control_panel, text="Command (cmd)", bg=COLORS["panel"],
+            fg=COLORS["muted"], font=("Segoe UI", 8, "bold"), anchor="w",
+        ).grid(row=0, column=0, sticky="w", padx=(0, 6), pady=3)
+        command_entry = tk.Entry(
+            control_panel, bg=COLORS["tile"], fg=COLORS["text"],
+            insertbackground=COLORS["text"], relief="flat",
+        )
+        command_entry.grid(row=0, column=1, sticky="ew", pady=3)
+        tk.Label(
+            control_panel, text="Value (JSON)", bg=COLORS["panel"],
+            fg=COLORS["muted"], font=("Segoe UI", 8, "bold"), anchor="w",
+        ).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=3)
+        command_value_entry = tk.Entry(
+            control_panel, bg=COLORS["tile"], fg=COLORS["text"],
+            insertbackground=COLORS["text"], relief="flat",
+        )
+        command_value_entry.grid(row=1, column=1, sticky="ew", pady=3)
+        tk.Label(
+            control_panel, text="Examples: SET_MEASUREMENT / true · STOP / blank",
+            bg=COLORS["panel"], fg=COLORS["muted"],
+            font=("Segoe UI", 7), anchor="w", wraplength=300,
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(2, 6))
+        tk.Label(
+            control_panel, text="Response", bg=COLORS["panel"],
+            fg=COLORS["muted"], font=("Segoe UI", 8, "bold"), anchor="w",
+        ).grid(row=3, column=0, columnspan=2, sticky="w")
+        response_box = tk.Text(
+            control_panel, height=5, wrap="word", bg=COLORS["tile"],
+            fg=COLORS["text"], insertbackground=COLORS["text"],
+            relief="flat", state="disabled", font=("Consolas", 8),
+        )
+        response_box.grid(row=4, column=0, columnspan=2, sticky="nsew", pady=(3, 6))
+        control_panel.grid_rowconfigure(4, weight=1)
+        last_displayed_reply = [None]
+
+        def show_response(value: dict | str) -> None:
+            response_box.config(state="normal")
+            response_box.delete("1.0", "end")
+            response_box.insert(
+                "1.0", value if isinstance(value, str)
+                else json.dumps(value, ensure_ascii=False, indent=2),
+            )
+            response_box.config(state="disabled")
+
+        def send_arduino_command() -> None:
+            command_name = command_entry.get().strip()
+            if not command_name:
+                show_response("Enter a command name, such as SET_MEASUREMENT.")
+                return
+            port = self._arduino_port(laser)
+            command = {"cmd": command_name}
+            raw_value = command_value_entry.get().strip()
+            if raw_value:
+                try:
+                    command["value"] = json.loads(raw_value)
+                except json.JSONDecodeError:
+                    command["value"] = raw_value
+            if not self.monitor or not port or not self.monitor.send(
+                port, command, track_response=True
+            ):
+                show_response(f"Not sent: Arduino {port or '(no COM port)'} is not connected.")
+                return
+            show_response({"sent": command, "status": "waiting for Arduino response"})
+
+        tk.Button(
+            control_panel, text="Send command", command=send_arduino_command,
+            bg=COLORS["blue"], fg="#07111d", relief="flat", padx=9, pady=4,
+        ).grid(row=5, column=0, columnspan=2, sticky="e")
+        command_entry.bind("<Return>", lambda _event: send_arduino_command())
+        command_value_entry.bind("<Return>", lambda _event: send_arduino_command())
 
         scope_panel = tk.Frame(
             content, bg=COLORS["panel"], padx=9, pady=8,
             highlightthickness=1, highlightbackground=COLORS["border"],
         )
-        scope_panel.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(8, 0))
+        scope_panel.grid(
+            row=1, column=0, columnspan=2, sticky="nsew", padx=(0, 8), pady=(8, 0)
+        )
         tk.Label(
             scope_panel, text="PICOSCOPE", bg=COLORS["panel"],
             fg=COLORS["muted"], font=("Segoe UI", 9, "bold"),
@@ -1401,6 +1513,13 @@ class RackOverview(tk.Tk):
                 generator_status.config(text="No live PicoScope assigned to this shelf")
                 return
             settings = self.scope_live_monitor.signal_generator_settings_for(scope_id)
+            if scope_assignment:
+                settings["trigger_edge"] = (
+                    scope_assignment.get("trigger_edge") or settings.get("trigger_edge")
+                )
+                shelf_threshold = scope_assignment.get("trigger_threshold_mv")
+                if shelf_threshold is not None:
+                    settings["trigger_threshold_mv"] = float(shelf_threshold)
             waveform_path = Path(str(settings.get("waveform_csv", "data/SigGen_20261209.csv")))
             if not waveform_path.is_absolute():
                 waveform_path = self.config_path.resolve().parent / waveform_path
@@ -1465,6 +1584,11 @@ class RackOverview(tk.Tk):
                 else:
                     display = str(value)
                 widget.config(text=display)
+            if snapshot:
+                reply_time = snapshot.get("last_reply_time")
+                if reply_time and reply_time != last_displayed_reply[0]:
+                    show_response(snapshot.get("last_reply", {}))
+                    last_displayed_reply[0] = reply_time
             window.after(500, refresh_arduino_status)
 
         def refresh_instruments() -> None:
@@ -1475,7 +1599,7 @@ class RackOverview(tk.Tk):
             if not labmax:
                 power_light.itemconfig(1, fill=COLORS["gray"], outline=COLORS["gray"])
                 live_power_value.config(text="— W")
-                live_power_info.config(text="No LabMax configured for this shelf")
+                live_power_info.config(text="—")
             elif labmax.get("online"):
                 power_light.itemconfig(1, fill=COLORS["green"], outline=COLORS["green"])
                 power = labmax.get("power_w")
@@ -1483,18 +1607,18 @@ class RackOverview(tk.Tk):
                     text=f"{power:.6g} W" if isinstance(power, (int, float)) else "— W"
                 )
                 age = labmax.get("sample_age_s")
-                age_text = f" · {age:.1f}s ago" if isinstance(age, (int, float)) else ""
                 live_power_info.config(
-                    text=f"{labmax.get('port', 'LabMax')} · {labmax.get('identity') or 'connected'}{age_text}"
+                    text=f"Updated {age:.1f}s ago"
+                    if isinstance(age, (int, float)) else "Updated —"
                 )
             elif labmax.get("last_error"):
                 power_light.itemconfig(1, fill=COLORS["red"], outline=COLORS["red"])
                 live_power_value.config(text="— W")
-                live_power_info.config(text=f"{labmax.get('port', 'LabMax')} · connection error")
+                live_power_info.config(text="—")
             else:
                 power_light.itemconfig(1, fill=COLORS["yellow"], outline=COLORS["yellow"])
                 live_power_value.config(text="— W")
-                live_power_info.config(text=f"{labmax.get('port', 'LabMax')} · waiting for sample")
+                live_power_info.config(text="—")
 
             scope_map = scope_assignment
             scope_statuses = self.scope_monitor.snapshots() if self.scope_monitor else {}
@@ -1586,6 +1710,8 @@ class RackOverview(tk.Tk):
                 scope_id, scope_owner, shelf,
                 scope_assignment.get("waveform_channel", ""), serial_number,
                 scope_assignment.get("trigger_channel", "EXT"),
+                scope_assignment.get("trigger_edge") or None,
+                scope_assignment.get("trigger_threshold_mv"),
             )
             if not accepted:
                 scope_connection_value.config(text=message)
@@ -1629,6 +1755,44 @@ class RackOverview(tk.Tk):
             f"MEAS {'ON' if measuring else 'OFF' if arduino_text == 'online' else '—'} · "
             f"T {temp_text} · Power {power_text} · Scope {scope_channels} {scope_text}"
         )
+
+    def _log_device_disconnects(
+        self, arduinos: dict, labmaxes: dict, scopes: dict,
+    ) -> None:
+        if not self.data_store:
+            return
+
+        current: dict[str, tuple[bool, str, str]] = {}
+        for port, snapshot in arduinos.items():
+            current[f"arduino:{port}"] = (
+                bool(snapshot.get("online")), f"Arduino on {port}",
+                snapshot.get("last_error") or "no recent status response",
+            )
+        for shelf, snapshot in labmaxes.items():
+            current[f"labmax:{shelf}"] = (
+                bool(snapshot.get("online")), f"LabMax on shelf {shelf}",
+                snapshot.get("last_error") or "no recent power reading",
+            )
+        for scope_id, snapshot in scopes.items():
+            current[f"scope:{scope_id}"] = (
+                bool(snapshot.get("online")), f"PicoScope {scope_id}",
+                snapshot.get("message") or "scope is no longer detected",
+            )
+
+        if self.zaber_controller and self.zaber_controller.mode == "real":
+            for shelf, snapshot in self.zaber_controller.rail_snapshots().items():
+                current[f"zaber:{shelf}"] = (
+                    bool(snapshot.get("online")), f"Zaber rail on shelf {shelf}",
+                    snapshot.get("message") or "rail is no longer responding",
+                )
+
+        for key, (online, label, reason) in current.items():
+            was_online = self._device_online_state.get(key)
+            if was_online is True and not online:
+                self.data_store.logger.warning(
+                    "Communication lost with %s: %s", label, reason
+                )
+            self._device_online_state[key] = online
 
     def _refresh_shelf_pages(
         self, snapshots: dict, labmaxes: dict, scope_statuses: dict,
@@ -1890,7 +2054,7 @@ class RackOverview(tk.Tk):
         fall_time_ns = result.get("fall_time_ns")
         self.data_store.logger.info(
             "PicoScope %s shelf %s laser %s: %s-wave average, %s samples at %.6g ns/sample, fall time %s ns",
-            result.get("scope_id"), request.get("shelf"), serial,
+            result.get("scope_id"), request.get("shelf"), request.get("laser_serial", "unknown"),
             result.get("average_count"), result.get("sample_count"),
             result.get("sample_interval_ns", 0.0), fall_time_ns,
         )
@@ -1911,8 +2075,35 @@ class RackOverview(tk.Tk):
 
 
 def main() -> int:
-    config_path = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else DEFAULT_CONFIG
+    parser = argparse.ArgumentParser(
+        description="Trident laser lifetest GUI",
+    )
+    parser.add_argument(
+        "config", nargs="?", type=Path, default=DEFAULT_CONFIG,
+        help="configuration JSON file (default: laser_config.json)",
+    )
+    parser.add_argument(
+        "--open", action="store_true", dest="open_laser",
+        help="open a laser details page at startup (requires --laser and --shelf)",
+    )
+    parser.add_argument(
+        "--laser", type=int, help="laser position on its shelf (1–8)",
+    )
+    parser.add_argument(
+        "--shelf", type=int, help="shelf number (1–3)",
+    )
+    args = parser.parse_args()
+    if args.open_laser and (args.laser is None or args.shelf is None):
+        parser.error("--open requires both --laser and --shelf")
+    if not args.open_laser and (args.laser is not None or args.shelf is not None):
+        parser.error("--laser and --shelf require --open")
+    if args.open_laser and not (1 <= args.laser <= 8 and 1 <= args.shelf <= 3):
+        parser.error("--laser must be 1–8 and --shelf must be 1–3")
+
+    config_path = args.config.resolve()
     app = RackOverview(config_path)
+    if args.open_laser:
+        app.after_idle(lambda: app.open_laser_shortcut(args.shelf, args.laser))
     app.mainloop()
     return 0
 
